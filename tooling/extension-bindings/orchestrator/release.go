@@ -15,10 +15,44 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	goemitter "github.com/runtimeconditions/extensions/tooling/extension-bindings/emitters/go"
 	"github.com/runtimeconditions/extensions/tooling/extension-bindings/normalizer"
 )
+
+// proxyBase returns the first usable Go module proxy from GOPROXY, defaulting
+// to proxy.golang.org. "off" and "direct" are not usable here because the pin
+// must describe the archive consumers actually download.
+func proxyBase() string {
+	if gp := os.Getenv("GOPROXY"); gp != "" {
+		if first := strings.Split(gp, ",")[0]; first != "off" && first != "direct" {
+			return first
+		}
+	}
+	return "https://proxy.golang.org"
+}
+
+// proxyModuleZip fetches a dependency's module zip exactly as consumers download
+// it: from the Go module proxy. The release manifest must pin these bytes, not
+// the orchestrator's internal deterministic zip, or rc's SHA-256 check of the
+// downloaded archive fails (runtimeconditions/rc-cli#23).
+func proxyModuleZip(proxy, coordinate, version string) ([]byte, error) {
+	name := escapeModule(coordinate) + "/@v/" + escapeModule(version) + ".zip"
+	if strings.HasPrefix(proxy, "file://") {
+		return os.ReadFile(filepath.Join(strings.TrimPrefix(proxy, "file://"), filepath.FromSlash(name)))
+	}
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Get(strings.TrimSuffix(proxy, "/") + "/" + name)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("proxy returned %s for %s: the dependency must be published before its pin can be recorded", resp.Status, name)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 256<<20))
+}
 
 func mapValue(value any) map[string]any { mapping, _ := value.(map[string]any); return mapping }
 func stringValue(value any) string      { text, _ := value.(string); return text }
@@ -84,12 +118,23 @@ func (p *Pipeline) releaseManifest(bt *BuiltTarget, build *Build) (map[string]an
 			minimum = version
 			next = nextBreaking(version)
 		}
-		artifact := dependency.Artifacts[kind]
-		data, err := os.ReadFile(artifact)
-		if err != nil {
-			return nil, err
+		var sha string
+		if kind == "go-module-zip" {
+			// Pin the archive consumers download from the proxy, not the
+			// orchestrator's internal deterministic zip (rc-cli#23).
+			data, err := proxyModuleZip(proxyBase(), dependency.Target.Config.Coordinate, version)
+			if err != nil {
+				return nil, fmt.Errorf("dependency %s (%s@%s): %w", key, dependency.Target.Config.Coordinate, version, err)
+			}
+			sha = normalizer.SHA256Hex(data)
+		} else {
+			data, err := os.ReadFile(dependency.Artifacts[kind])
+			if err != nil {
+				return nil, err
+			}
+			sha = normalizer.SHA256Hex(data)
 		}
-		dependencies = append(dependencies, map[string]any{"extension": dependency.Target.Set.RootExtension, "coordinate": dependency.Target.Config.Coordinate, "name": dependency.Target.Config.Name, "testedVersion": version, "compatibleVersionRange": map[string]any{"minimumInclusive": minimum, "nextBreakingExclusive": next}, "artifact": map[string]any{"kind": kind, "sha256": normalizer.SHA256Hex(data)}})
+		dependencies = append(dependencies, map[string]any{"extension": dependency.Target.Set.RootExtension, "coordinate": dependency.Target.Config.Coordinate, "name": dependency.Target.Config.Name, "testedVersion": version, "compatibleVersionRange": map[string]any{"minimumInclusive": minimum, "nextBreakingExclusive": next}, "artifact": map[string]any{"kind": kind, "sha256": sha}})
 	}
 	identity := bt.Document.Model.RootExtension
 	result := map[string]any{"apiVersion": "runtimeconditions.io/binding-release/v1alpha1", "kind": "RuntimeConditionsBindingRelease", "package": packageIdentity, "model": map[string]any{"apiVersion": bt.Document.Model.APIVersion, "semanticSha256": bt.Document.Model.Metadata.SemanticSHA256}, "rootExtension": identity, "dependencyLock": bt.Document.Lock, "packageDependencies": dependencies, "provenance": map[string]any{"mode": "production", "orchestrator": orchestrator, "profiler": profiler, "sourceDirectory": bt.Target.Config.SourceDirectory, "targetReleaseTag": bt.Target.Config.SourceDirectory + "/v" + bt.Target.Config.Version}}

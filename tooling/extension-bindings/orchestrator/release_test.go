@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/runtimeconditions/extensions/tooling/extension-bindings/normalizer"
@@ -97,5 +100,63 @@ func TestPreviousTargetFoundInSharedCommitRelease(t *testing.T) {
 	release, err := pipeline.previousRelease(plan.Targets[0])
 	if err != nil || release == nil || release.TagName != "bindings/new-channel/python/v0.6.1" {
 		t.Fatalf("shared target release not found: %+v %v", release, err)
+	}
+}
+
+func TestProxyModuleZipPinsProxyBytes(t *testing.T) {
+	zipBytes := []byte("fake module zip served by the proxy")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/example.com/mod/@v/v1.2.3.zip") {
+			_, _ = w.Write(zipBytes)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	data, err := proxyModuleZip(server.URL, "example.com/mod", "v1.2.3")
+	if err != nil {
+		t.Fatalf("proxyModuleZip: %v", err)
+	}
+	if string(data) != string(zipBytes) {
+		t.Fatalf("got %q, want the proxy-served bytes %q", data, zipBytes)
+	}
+	if got := normalizer.SHA256Hex(data); got != normalizer.SHA256Hex(zipBytes) {
+		t.Fatalf("pin %s does not match proxy zip sha256 %s", got, normalizer.SHA256Hex(zipBytes))
+	}
+
+	if _, err := proxyModuleZip(server.URL, "example.com/missing", "v9.9.9"); err == nil {
+		t.Fatal("expected an error for a dependency the proxy has not published")
+	}
+}
+
+func TestProxyModuleZipFileProxy(t *testing.T) {
+	dir := t.TempDir()
+	zipBytes := []byte("file proxy zip")
+	name := filepath.Join(dir, "example.com", "mod", "@v", "v0.1.0.zip")
+	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, zipBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data, err := proxyModuleZip("file://"+dir, "example.com/mod", "v0.1.0")
+	if err != nil || string(data) != string(zipBytes) {
+		t.Fatalf("file proxy: data=%q err=%v", data, err)
+	}
+}
+
+func TestProxyBase(t *testing.T) {
+	t.Setenv("GOPROXY", "")
+	if got := proxyBase(); got != "https://proxy.golang.org" {
+		t.Fatalf("default = %q", got)
+	}
+	t.Setenv("GOPROXY", "https://goproxy.example.com,https://proxy.golang.org")
+	if got := proxyBase(); got != "https://goproxy.example.com" {
+		t.Fatalf("first entry = %q", got)
+	}
+	t.Setenv("GOPROXY", "off")
+	if got := proxyBase(); got != "https://proxy.golang.org" {
+		t.Fatalf("off falls back to default = %q", got)
 	}
 }
